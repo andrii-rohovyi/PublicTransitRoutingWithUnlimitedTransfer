@@ -4,6 +4,8 @@
 #include <vector>
 #include <string>
 #include <set>
+#include <queue>
+#include <utility>
 #include <concepts>
 
 #include "../../../Helpers/Helpers.h"
@@ -52,9 +54,10 @@ namespace RAPTOR::FILTRA {
 // tie-breaking (by id_R / id_V) could be layered on top if a minimal set is
 // required.
 // EXPLORE_ENDPOINT_TRANSFERS selects between two variants:
-//   true  -- full canonical MR: walk -> trip -> walk -> trip -> walk. The initial
-//            walk lets trip 1 be boarded away from the source; the final walk
-//            witness-prunes candidates. Smaller shortcut set, slower to build.
+//   true  -- full canonical RAPTOR: walk -> trip -> walk -> trip -> walk (one-hop
+//            transfers throughout). The initial walk lets trip 1 be boarded away
+//            from the source; the final walk witness-prunes candidates. Smaller
+//            shortcut set, slower to build.
 //   false -- endpoint-optimised: trip -> walk -> trip. Skips the initial and final
 //            walks, relying on every stop being used as a source, so a journey
 //            that walks before boarding is covered by the search from its boarding
@@ -416,7 +419,7 @@ private:
     inline void initializeSource() noexcept {
         directTransferArrivalLabels[sourceStop].arrivalTime = 0;
         stopsReachedByDirectTransfer.emplace_back(sourceStop);
-        //Canonical MR explores the initial transfer (initialDijkstra). The input
+        //Canonical RAPTOR relaxes the initial transfer as a single hop. The input
         //graph is transitively closed, so one hop is the shortest walk; bound it
         //by the radius. Edges are sorted by ascending travel time.
         if constexpr (!ExploreEndpointTransfers) return;
@@ -498,14 +501,29 @@ private:
         stopsUpdatedByRoute.clear();
     }
 
-    // No final-transfer / witness-domination phase: shortcuts are emitted
-    // directly in arrivalByRoute2 (over-generating, no pruning), so this only
-    // clears the round-2 arrivals.
-    // Canonical MR's finalDijkstra, as a one-hop phase: the input graph is
-    // transitively closed, so a single hop is the shortest walk. A candidate is
-    // witnessed (and discarded) if some 2-trip journey reaches its stop strictly
-    // earlier by walking; survivors become shortcuts. The route-based arrivals are
-    // snapshotted first so the test is independent of relaxation order.
+    // Canonical MR's finalDijkstra (Algorithms/RAPTOR/ULTRA/ShortcutSearch.h),
+    // as a strictly ONE-HOP witness-pruning phase.
+    //
+    // Trip-2 route arrivals are settled in increasing arrival-time order (a lazy-
+    // deletion min-heap). When a candidate destination is settled it is the
+    // earliest unprocessed 2-trip arrival, so nothing can still witness it: its
+    // intermediate shortcut is emitted and its sibling destinations (reached by
+    // the same trip-2 boarding stop, hence covered by the same shortcut) are
+    // dropped. Each surviving route arrival then relaxes a SINGLE final walk,
+    // which can witness later (higher-arrival) candidates -- a 2-trip journey that
+    // reaches their stop strictly earlier by one walk.
+    //
+    // Two deviations from canonical make this faithful to the one-hop query model:
+    //  * Only route arrivals that SURVIVE (are query-reachable via their boarding
+    //    stop's emitted shortcut) relax. Walked-to and witnessed stops do not,
+    //    because reaching them already used a walk and a second walk would be two
+    //    consecutive transfer edges -- which a one-hop query can never take. This
+    //    can only under-prune (keep a superfluous shortcut), never over-prune.
+    //  * A survivor relaxes from its route arrival time; because a survivor is
+    //    never witnessed, its label still equals that time, so the popped key `t`
+    //    is the correct base.
+    // Canonical, by contrast, relaxes from every extracted vertex (chaining walks)
+    // because its queries use multi-hop Dijkstra transfers.
     inline void finalOneHopTransfers() noexcept {
         if constexpr (!ExploreEndpointTransfers) {
             //Endpoint-optimised variant: shortcuts are emitted unconditionally at
@@ -513,32 +531,86 @@ private:
             stopsUpdatedByRoute.clear();
             return;
         }
-        finalRouteArrivals.clear();
+        shortcutDestinationCandidates.clear();
+        //Min-heap of (arrivalTime, stop). Lazy deletion: a popped entry whose time
+        //no longer matches the stop's current label was superseded by a witness.
+        std::priority_queue<std::pair<int, StopId>, std::vector<std::pair<int, StopId>>, std::greater<>> queue;
         for (const StopId stop : stopsUpdatedByRoute) {
-            finalRouteArrivals.emplace_back(stop, twoTripsArrivalLabels[stop].arrivalTime);
-        }
-        for (const auto& [from, baseTime] : finalRouteArrivals) {
-            for (const Edge edge : data.transferGraph.edgesFrom(from)) {
-                const int travelTime = data.transferGraph.get(TravelTime, edge);
-                if (travelTime > maxTransferTravelTime) break;
-                const Vertex to = data.transferGraph.get(ToVertex, edge);
-                if (!data.isStop(to)) continue;
-                const int newArrivalTime = baseTime + travelTime;
-                if (newArrivalTime < twoTripsArrivalLabels[to].arrivalTime) {
-                    updateArrival<2>(to, newArrivalTime, timestamp);
-                    //A witness reached this stop earlier => its candidate dies.
-                    twoTripsRouteParent[StopId(to)] = noStop;
+            queue.emplace(twoTripsArrivalLabels[stop].arrivalTime, stop);
+            const StopId routeParent = twoTripsRouteParent[stop];
+            if (stop == traceDest) {
+                std::cout << "TRACE final-reg: dest=" << stop << " twoTripArr=" << twoTripsArrivalLabels[stop].arrivalTime
+                          << " routeParent(boarding)=" << routeParent
+                          << " shortcutOrigin[boarding]=" << (data.isStop(routeParent) ? (long)shortcutOrigin[routeParent] : -1)
+                          << " isStop(rp)=" << data.isStop(routeParent) << std::endl;
+            }
+            if (data.isStop(routeParent)) {
+                if (!shortcutDestinationCandidates.contains(routeParent)) {
+                    shortcutDestinationCandidates.insert(routeParent);
                 }
+                shortcutDestinationCandidates[routeParent].insert(stop);
             }
         }
-        for (const auto& [stop, baseTime] : finalRouteArrivals) {
-            suppressUnusedParameterWarning(baseTime);
-            const StopId boardStop = twoTripsRouteParent[stop];
-            if (!data.isStop(boardStop)) continue;
-            if (shortcutOrigin[boardStop] == noStop) continue;
-            if (shortcutAlreadyExists(boardStop)) continue;
-            shortcuts.emplace_back(shortcutOrigin[boardStop], boardStop, shortcutEdgeTime[boardStop]);
-            twoTripsRouteParent[stop] = noStop;
+        while (!queue.empty() && !shortcutDestinationCandidates.empty()) {
+            const std::pair<int, StopId> top = queue.top();
+            queue.pop();
+            const int t = top.first;
+            const StopId stop = top.second;
+            if (stop == traceDest) {
+                std::cout << "TRACE final-pop: dest=" << stop << " t=" << t << " curLabel=" << twoTripsArrivalLabels[stop].arrivalTime
+                          << " routeParent=" << twoTripsRouteParent[stop]
+                          << (t != twoTripsArrivalLabels[stop].arrivalTime ? " => STALE(witnessed), skipped" : "")
+                          << ((t == twoTripsArrivalLabels[stop].arrivalTime && !data.isStop(twoTripsRouteParent[stop])) ? " => no routeParent, skipped" : "")
+                          << std::endl;
+            }
+            if (t != twoTripsArrivalLabels[stop].arrivalTime) continue; //stale (witnessed)
+            const StopId routeParent = twoTripsRouteParent[stop];
+            //A witnessed or walked-to stop has no valid route parent: it emits no
+            //shortcut and must not relay a (multi-hop) one-hop witness.
+            if (!data.isStop(routeParent)) continue;
+            //Settle: no earlier journey witnessed this candidate => emit its shortcut.
+            if (shortcutOrigin[routeParent] != noStop && !shortcutAlreadyExists(routeParent)) {
+                shortcuts.emplace_back(shortcutOrigin[routeParent], routeParent, shortcutEdgeTime[routeParent]);
+            }
+            //One shortcut per boarding stop covers all its destinations: drop the rest.
+            for (const StopId obsoleteCandidate : shortcutDestinationCandidates[routeParent]) {
+                if (obsoleteCandidate != stop) twoTripsRouteParent[obsoleteCandidate] = noStop;
+            }
+            shortcutDestinationCandidates.remove(routeParent);
+            //Relax a single final walk from this reachable route arrival. Only a
+            //ZERO-length (co-located) walk may witness: a one-hop query reaches the
+            //co-located stop at the same time with no extra transfer, so the witness
+            //is always reproducible. A non-zero walk-witness would require the query
+            //to chain that walk with the destination's onward transfer (two
+            //consecutive transfers), which the one-hop model forbids -- pruning on it
+            //drops shortcuts that continuing journeys genuinely need.
+            for (const Edge edge : data.transferGraph.edgesFrom(stop)) {
+                const int travelTime = data.transferGraph.get(TravelTime, edge);
+                if (travelTime != 0) break;
+                const Vertex to = data.transferGraph.get(ToVertex, edge);
+                if (!data.isStop(to)) continue;
+                const int newArrivalTime = t + travelTime;
+                if (newArrivalTime < twoTripsArrivalLabels[to].arrivalTime) {
+                    if (StopId(to) == traceDest) {
+                        std::cout << "TRACE final-witness: dest=" << to << " WITNESSED by s=" << stop
+                                  << " via edge tt=" << travelTime << " newArr=" << newArrivalTime
+                                  << " (prevLabel=" << twoTripsArrivalLabels[to].arrivalTime << ")" << std::endl;
+                    }
+                    updateArrival<2>(to, newArrivalTime, timestamp);
+                    queue.emplace(newArrivalTime, StopId(to));
+                    //A witness reached `to` strictly earlier => its candidate dies.
+                    const StopId toRouteParent = twoTripsRouteParent[to];
+                    if (data.isStop(toRouteParent)) {
+                        if (shortcutDestinationCandidates.contains(toRouteParent)) {
+                            shortcutDestinationCandidates[toRouteParent].erase(StopId(to));
+                            if (shortcutDestinationCandidates[toRouteParent].empty()) {
+                                shortcutDestinationCandidates.remove(toRouteParent);
+                            }
+                        }
+                        twoTripsRouteParent[StopId(to)] = noStop;
+                    }
+                }
+            }
         }
         stopsUpdatedByRoute.clear();
     }
@@ -619,6 +691,11 @@ private:
     }
 
     inline void relaxIntermediateEdge(const Vertex vertex, const int arrivalTime, const StopId parent, const int edgeTime) noexcept {
+        if (vertex == traceDest) {
+            std::cout << "TRACE intermediateEdge: dest=" << vertex << " arr=" << arrivalTime
+                      << " from trip1stop=" << parent << " (trip1arr=" << oneTripArrivalLabels[parent].arrivalTime
+                      << ") edge=" << edgeTime << " parentIsCandidate=" << (oneTripTransferParent[parent] == parent) << std::endl;
+        }
         // parent is a trip-1 arrival; the intermediate transfer is the SINGLE
         // edge parent->vertex. The shortcut origin is parent itself iff parent is
         // a candidate trip-1 end (its trip was boarded from the source station);
@@ -661,6 +738,11 @@ private:
     template<int ROUND>
     inline void updateArrival(const Vertex vertex, const int arrivalTime, const u_int16_t labelTimestamp) noexcept {
         markTouched(vertex);
+        if (vertex == traceDest) {
+            std::cout << "TRACE updateArrival<" << ROUND << "> dest=" << vertex << " newArr=" << arrivalTime
+                      << " prev2Trip=" << twoTripsArrivalLabels[vertex].arrivalTime
+                      << " prev1Trip=" << oneTripArrivalLabels[vertex].arrivalTime << std::endl;
+        }
         if constexpr (ROUND == 0) {
             zeroTripsArrivalLabels[vertex].arrivalTime = arrivalTime;
             suppressUnusedParameterWarning(labelTimestamp);

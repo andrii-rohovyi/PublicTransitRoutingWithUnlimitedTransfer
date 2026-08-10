@@ -171,6 +171,7 @@ public:
         addParameter("Pin multiplier", "1");
         addParameter("Count optimal candidates?", "false");
         addParameter("Ignore isolated candidates?", "false");
+        addParameter("Witness pruning (full canonical)?", "false");
     }
 
     virtual void execute() noexcept {
@@ -201,6 +202,18 @@ private:
 
     template<bool COUNT_OPTIMAL_CANDIDATES, bool IGNORE_ISOLATED_CANDIDATES>
     inline void run() const noexcept {
+        // EXPLORE_ENDPOINT_TRANSFERS=true is the full-canonical variant with
+        // witness pruning (small shortcut set); false is the endpoint-optimised
+        // variant (no witness pruning, over-generating but validated 1000/1000).
+        if (getParameter<bool>("Witness pruning (full canonical)?")) {
+            build<COUNT_OPTIMAL_CANDIDATES, IGNORE_ISOLATED_CANDIDATES, true>();
+        } else {
+            build<COUNT_OPTIMAL_CANDIDATES, IGNORE_ISOLATED_CANDIDATES, false>();
+        }
+    }
+
+    template<bool COUNT_OPTIMAL_CANDIDATES, bool IGNORE_ISOLATED_CANDIDATES, bool EXPLORE_ENDPOINT_TRANSFERS>
+    inline void build() const noexcept {
         const std::string inputFile = getParameter("Input file");
         const int transferRadius = getParameter<int>("Transfer radius (s)");
         const std::string outputFile = getParameter("Output file");
@@ -211,7 +224,7 @@ private:
         data.useImplicitDepartureBufferTimes();
         data.printInfo();
 
-        RAPTOR::FILTRA::Builder<false, COUNT_OPTIMAL_CANDIDATES, IGNORE_ISOLATED_CANDIDATES> shortcutGraphBuilder(data);
+        RAPTOR::FILTRA::Builder<false, COUNT_OPTIMAL_CANDIDATES, IGNORE_ISOLATED_CANDIDATES, EXPLORE_ENDPOINT_TRANSFERS> shortcutGraphBuilder(data);
         std::cout << "Computing one-hop stop-to-stop ULTRA shortcuts with radius " << transferRadius << "s (parallel with " << numberOfThreads << " threads)." << std::endl;
         shortcutGraphBuilder.computeShortcuts(ThreadPinning(numberOfThreads, pinMultiplier), transferRadius);
         Graph::move(std::move(shortcutGraphBuilder.getShortcutGraph()), data.transferGraph);
