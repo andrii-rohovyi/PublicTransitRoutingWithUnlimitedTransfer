@@ -116,6 +116,7 @@ namespace Meta {
             typeID = typeID.substr(9, typeID.size() - 10);
             typeID = String::replaceAll(typeID, "> ", ">");
             typeID = String::replaceAll(typeID, "::__debug::", "::");
+            typeID = String::replaceAll(typeID, "::__1::", "::"); // libc++ inline namespace (macOS)
             size_t i = String::firstIndexOf(typeID, ", std::allocator<");
             while (i < typeID.size()) {
                 int parenthesisCount = 1;
